@@ -1,0 +1,71 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','session-start.js'))\""
+          }
+        ],
+        "description": "Load previous session context on new session"
+      },
+      {
+        "matcher": "resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','session-start.js'))\""
+          }
+        ],
+        "description": "Load previous session context on resume"
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "auto",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','pre-compact.js'))\""
+          }
+        ],
+        "description": "Save state before auto compaction"
+      },
+      {
+        "matcher": "manual",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','pre-compact.js'))\""
+          }
+        ],
+        "description": "Save state before manual compaction"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','session-end.js'))\""
+          }
+        ],
+        "description": "Persist session summary from transcript"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(require('os').homedir(),'.claude','scripts','memory','auto-learn.js'))\""
+          }
+        ],
+        "description": "Auto-prompt pattern extraction for long sessions"
+      }
+    ]
+  }
+}
