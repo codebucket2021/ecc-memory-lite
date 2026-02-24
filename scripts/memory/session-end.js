@@ -7,6 +7,7 @@
  * for cross-session continuity.
  *
  * Session files go to <cwd>/.claude/sessions/ (project-level).
+ * Now includes structured metadata block for cross-hook reuse.
  */
 
 const path = require('path');
@@ -20,108 +21,12 @@ const {
   readFile,
   writeFile,
   replaceInFile,
+  parseSessionMetadata,
+  buildSessionMetadata,
+  extractSessionSummary,
+  buildSummarySection,
   log,
 } = require('./lib/utils');
-
-/**
- * Extract summary from a JSONL transcript file.
- */
-function extractSessionSummary(transcriptPath) {
-  const content = readFile(transcriptPath);
-  if (!content) return null;
-
-  const lines = content.split('\n').filter(Boolean);
-  const userMessages = [];
-  const toolsUsed = new Set();
-  const filesModified = new Set();
-  let parseErrors = 0;
-
-  for (const line of lines) {
-    try {
-      const entry = JSON.parse(line);
-
-      // Collect user messages
-      if (entry.type === 'user' || entry.role === 'user' || entry.message?.role === 'user') {
-        const rawContent = entry.message?.content ?? entry.content;
-        const text =
-          typeof rawContent === 'string'
-            ? rawContent
-            : Array.isArray(rawContent)
-              ? rawContent.map((c) => (c && c.text) || '').join(' ')
-              : '';
-        if (text.trim()) {
-          userMessages.push(text.trim().slice(0, 200));
-        }
-      }
-
-      // Collect tool names & modified files (direct tool_use entries)
-      if (entry.type === 'tool_use' || entry.tool_name) {
-        const toolName = entry.tool_name || entry.name || '';
-        if (toolName) toolsUsed.add(toolName);
-
-        const filePath = entry.tool_input?.file_path || entry.input?.file_path || '';
-        if (filePath && (toolName === 'Edit' || toolName === 'Write')) {
-          filesModified.add(filePath);
-        }
-      }
-
-      // Extract tool uses from assistant content blocks
-      if (entry.type === 'assistant' && Array.isArray(entry.message?.content)) {
-        for (const block of entry.message.content) {
-          if (block.type === 'tool_use') {
-            const toolName = block.name || '';
-            if (toolName) toolsUsed.add(toolName);
-
-            const filePath = block.input?.file_path || '';
-            if (filePath && (toolName === 'Edit' || toolName === 'Write')) {
-              filesModified.add(filePath);
-            }
-          }
-        }
-      }
-    } catch {
-      parseErrors++;
-    }
-  }
-
-  if (parseErrors > 0) {
-    log(`[SessionEnd] Skipped ${parseErrors}/${lines.length} unparseable lines`);
-  }
-
-  if (userMessages.length === 0) return null;
-
-  return {
-    userMessages: userMessages.slice(-10),
-    toolsUsed: Array.from(toolsUsed).slice(0, 20),
-    filesModified: Array.from(filesModified).slice(0, 30),
-    totalMessages: userMessages.length,
-  };
-}
-
-function buildSummarySection(summary) {
-  let section = '## Session Summary\n\n';
-
-  section += '### Tasks\n';
-  for (const msg of summary.userMessages) {
-    section += `- ${msg.replace(/\n/g, ' ').replace(/`/g, '\\`')}\n`;
-  }
-  section += '\n';
-
-  if (summary.filesModified.length > 0) {
-    section += '### Files Modified\n';
-    for (const f of summary.filesModified) {
-      section += `- ${f}\n`;
-    }
-    section += '\n';
-  }
-
-  if (summary.toolsUsed.length > 0) {
-    section += `### Tools Used\n${summary.toolsUsed.join(', ')}\n\n`;
-  }
-
-  section += `### Stats\n- Total user messages: ${summary.totalMessages}\n`;
-  return section;
-}
 
 async function main() {
   // Read stdin JSON for transcript_path
@@ -155,21 +60,42 @@ async function main() {
   }
 
   if (fs.existsSync(sessionFile)) {
-    // Update existing session file timestamp
-    const updated = replaceInFile(
+    // Update existing session file
+    const existing = readFile(sessionFile);
+
+    // Update metadata block if present
+    const oldMeta = parseSessionMetadata(existing);
+    if (oldMeta) {
+      const updatedMeta = {
+        ...oldMeta,
+        lastUpdated: currentTime,
+        totalMessages: summary ? summary.totalMessages : oldMeta.totalMessages,
+        toolsUsed: summary
+          ? [...new Set([...oldMeta.toolsUsed, ...summary.toolsUsed])]
+          : oldMeta.toolsUsed,
+        filesModified: summary
+          ? [...new Set([...oldMeta.filesModified, ...summary.filesModified])]
+          : oldMeta.filesModified,
+      };
+      const oldMetaBlock = existing.match(/<!-- metadata\n[\s\S]*?\n-->/);
+      if (oldMetaBlock) {
+        const newContent = existing.replace(oldMetaBlock[0], buildSessionMetadata(updatedMeta));
+        writeFile(sessionFile, newContent);
+      }
+    }
+
+    // Update timestamp in Markdown header
+    replaceInFile(
       sessionFile,
       /\*\*Last Updated:\*\*.*/,
       `**Last Updated:** ${currentTime}`
     );
-    if (!updated) {
-      log(`[SessionEnd] Failed to update timestamp`);
-    }
 
     // Replace blank template with actual summary
     if (summary) {
-      const existing = readFile(sessionFile);
-      if (existing && existing.includes('[Session context goes here]')) {
-        const updatedContent = existing.replace(
+      const current = readFile(sessionFile);
+      if (current && current.includes('[Session context goes here]')) {
+        const updatedContent = current.replace(
           /## Current State\s*\n\s*\[Session context goes here\][\s\S]*?### Context to Load\s*\n```\s*\n\[relevant files\]\s*\n```/,
           buildSummarySection(summary)
         );
@@ -179,12 +105,25 @@ async function main() {
 
     log(`[SessionEnd] Updated: ${sessionFile}`);
   } else {
-    // Create new session file
+    // Create new session file with metadata block
+    const meta = {
+      project: projectName,
+      date: today,
+      started: currentTime,
+      lastUpdated: currentTime,
+      compactions: 0,
+      totalMessages: summary ? summary.totalMessages : 0,
+      tags: [],
+      toolsUsed: summary ? summary.toolsUsed : [],
+      filesModified: summary ? summary.filesModified : [],
+    };
+
     const summarySection = summary
       ? buildSummarySection(summary)
       : `## Current State\n\n[Session context goes here]\n\n### Completed\n- [ ]\n\n### In Progress\n- [ ]\n\n### Notes for Next Session\n-\n\n### Context to Load\n\`\`\`\n[relevant files]\n\`\`\``;
 
-    const template = `# Session: ${projectName} (${today})
+    const template = `${buildSessionMetadata(meta)}
+# Session: ${projectName} (${today})
 **Project:** ${projectName}
 **Date:** ${today}
 **Started:** ${currentTime}

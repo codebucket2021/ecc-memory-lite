@@ -5,16 +5,29 @@
  * Finds the most recent session file and injects its content
  * into Claude's context via stdout. Also reports available
  * learned skills (project-level + global common).
+ *
+ * Now includes:
+ * - Frontmatter parsing for skill relevance scoring
+ * - Skills sorted by relevance (high-relevance first)
+ * - Session metadata parsing for context
+ * - Content hash deduplication (project skills override global duplicates)
  */
 
+const path = require('path');
 const {
   getProjectSessionsDir,
   getGlobalSessionsDir,
   getProjectLearnedDir,
   getGlobalLearnedDir,
+  getProjectName,
   ensureDir,
   findFiles,
   readFile,
+  parseFrontmatter,
+  scoreSkillRelevance,
+  parseSessionMetadata,
+  contentHash,
+  normalizeForHash,
   log,
   output,
 } = require('./lib/utils');
@@ -24,6 +37,7 @@ async function main() {
   const globalSessionsDir = getGlobalSessionsDir();
   const projectLearnedDir = getProjectLearnedDir();
   const globalLearnedDir = getGlobalLearnedDir();
+  const projectName = getProjectName();
 
   // Ensure directories exist
   ensureDir(projectSessionsDir);
@@ -41,6 +55,10 @@ async function main() {
     }
   }
 
+  // Build context string for relevance scoring
+  // Uses project name + recent session tasks
+  let contextForScoring = projectName;
+
   // Load and output the most recent session
   if (recentSessions.length > 0) {
     const latest = recentSessions[0];
@@ -50,6 +68,20 @@ async function main() {
     const content = readFile(latest.path);
     if (content && !content.includes('[Session context goes here]')) {
       output(`上次会话摘要:\n${content}`);
+
+      // Extract session metadata for skill scoring context
+      const meta = parseSessionMetadata(content);
+      if (meta) {
+        contextForScoring += ' ' + (meta.tags || []).join(' ');
+        contextForScoring += ' ' + (meta.toolsUsed || []).join(' ');
+        contextForScoring += ' ' + (meta.filesModified || []).join(' ');
+      }
+
+      // Also use task lines from session content for context
+      const taskLines = content.match(/^- .+$/gm);
+      if (taskLines) {
+        contextForScoring += ' ' + taskLines.slice(-5).join(' ');
+      }
     } else {
       log(`[SessionStart] Session file is empty template, skipping`);
     }
@@ -57,25 +89,108 @@ async function main() {
     log(`[SessionStart] No recent sessions found`);
   }
 
-  // Load learned skills into context
-  const projectSkills = findFiles(projectLearnedDir, '*.md');
-  const globalSkills = findFiles(globalLearnedDir, '*.md');
+  // Load learned skills with frontmatter parsing and relevance scoring
+  const projectSkillFiles = findFiles(projectLearnedDir, '*.md');
+  const globalSkillFiles = findFiles(globalLearnedDir, '*.md');
 
-  const allSkills = [
-    ...projectSkills.map(s => ({ ...s, scope: '项目' })),
-    ...globalSkills.map(s => ({ ...s, scope: '通用' })),
-  ];
+  // Track project-level content hashes for dedup
+  const projectHashes = new Set();
+
+  // Parse all skills with frontmatter
+  const allSkills = [];
+
+  // Process project skills first
+  for (const file of projectSkillFiles) {
+    const raw = readFile(file.path);
+    if (!raw || !raw.trim()) continue;
+
+    const { meta, content } = parseFrontmatter(raw);
+    const hash = contentHash(normalizeForHash(raw));
+    projectHashes.add(hash);
+
+    const fileName = path.basename(file.path, '.md');
+    const hasFrontmatter = Object.keys(meta).length > 0;
+
+    // Score relevance using frontmatter triggers/tags + filename
+    let score = 0;
+    if (hasFrontmatter) {
+      score = scoreSkillRelevance(meta.triggers || [], meta.tags || [], contextForScoring);
+    } else {
+      // No frontmatter: use filename tokens as fallback
+      const nameTokens = fileName.split(/[-_]+/).filter((t) => t.length > 1);
+      score = scoreSkillRelevance(nameTokens, [], contextForScoring);
+    }
+
+    allSkills.push({
+      path: file.path,
+      fileName,
+      scope: '项目',
+      meta,
+      content: raw,
+      score,
+      hasFrontmatter,
+    });
+  }
+
+  // Process global skills (skip duplicates that exist in project)
+  for (const file of globalSkillFiles) {
+    const raw = readFile(file.path);
+    if (!raw || !raw.trim()) continue;
+
+    // Dedup: skip if project already has same content
+    const hash = contentHash(normalizeForHash(raw));
+    if (projectHashes.has(hash)) {
+      log(`[SessionStart] Skipping duplicate global skill: ${path.basename(file.path)}`);
+      continue;
+    }
+
+    const { meta, content } = parseFrontmatter(raw);
+    const fileName = path.basename(file.path, '.md');
+    const hasFrontmatter = Object.keys(meta).length > 0;
+
+    let score = 0;
+    if (hasFrontmatter) {
+      score = scoreSkillRelevance(meta.triggers || [], meta.tags || [], contextForScoring);
+    } else {
+      const nameTokens = fileName.split(/[-_]+/).filter((t) => t.length > 1);
+      score = scoreSkillRelevance(nameTokens, [], contextForScoring);
+    }
+
+    allSkills.push({
+      path: file.path,
+      fileName,
+      scope: '通用',
+      meta,
+      content: raw,
+      score,
+      hasFrontmatter,
+    });
+  }
 
   if (allSkills.length > 0) {
-    log(`[SessionStart] Loading learned skills: ${projectSkills.length} project-level, ${globalSkills.length} global common`);
+    // Sort: high relevance first, no-frontmatter files at the end
+    allSkills.sort((a, b) => {
+      // Skills with frontmatter always rank above those without (when scores are equal)
+      if (a.hasFrontmatter !== b.hasFrontmatter) {
+        return a.hasFrontmatter ? -1 : 1;
+      }
+      return b.score - a.score;
+    });
+
+    log(
+      `[SessionStart] Loading learned skills: ${projectSkillFiles.length} project-level, ${globalSkillFiles.length} global common (${allSkills.length} after dedup)`
+    );
 
     const parts = [];
     for (const skill of allSkills) {
-      const content = readFile(skill.path);
-      if (content && content.trim()) {
-        const fileName = require('path').basename(skill.path, '.md');
-        parts.push(`### [${skill.scope}] ${fileName}\n${content.trim()}`);
+      const content = skill.content.trim();
+      if (!content) continue;
+
+      let header = `### [${skill.scope}] ${skill.fileName}`;
+      if (skill.hasFrontmatter && skill.meta.tags?.length) {
+        header += ` (tags: ${skill.meta.tags.join(', ')})`;
       }
+      parts.push(`${header}\n${content}`);
     }
 
     if (parts.length > 0) {

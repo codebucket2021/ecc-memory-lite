@@ -7,6 +7,7 @@
  * today, outputs a learning prompt via stdout.
  *
  * Uses a marker file to avoid prompting more than once per day.
+ * Updated: skill template now includes YAML frontmatter + dedup hint.
  */
 
 const path = require('path');
@@ -86,17 +87,28 @@ async function main() {
 - 项目专属经验 → ${projectLearnedDir}/
 - 跨项目通用经验 → ${globalLearnedDir}/
 
-文件格式：
+文件格式（包含 frontmatter）：
+\`\`\`
+---
+name: "{模式名称}"
+tags: [{相关标签，如 "node", "git", "debug"}]
+triggers: ["{触发关键词1}", "{触发关键词2}"]
+scope: project
+created: ${today}
+---
 # {模式名称}
-- 日期: ${today}
-- 适用场景: {何时应用此经验}
 
 ## 问题
-{具体描述}
+{具体描述遇到的问题}
 
 ## 解决方案
-{具体做法}
+{具体做法和关键代码}
 
+## 代码示例
+{如果有相关代码示例}
+\`\`\`
+
+保存前，请先检查目标目录中是否已有类似内容的文件，避免重复记录。
 跳过简单拼写错误和一次性问题。如果没有值得记录的模式，忽略此提示继续工作。`);
 
   process.exit(0);

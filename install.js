@@ -122,6 +122,8 @@ const paths = {
   scriptsMemoryDst: path.join(CLAUDE_DIR, "scripts", "memory"),
   learnSrc: path.join(SCRIPT_DIR, "commands", "learn.md"),
   learnDst: path.join(CLAUDE_DIR, "commands", "learn.md"),
+  recallSrc: path.join(SCRIPT_DIR, "commands", "recall.md"),
+  recallDst: path.join(CLAUDE_DIR, "commands", "recall.md"),
   initLiteSrc: path.join(SCRIPT_DIR, "commands", "init-lite.md"),
   initLiteDst: path.join(CLAUDE_DIR, "commands", "init-lite.md"),
   skillsDir: path.join(CLAUDE_DIR, "skills", "learned", "common"),
@@ -139,6 +141,7 @@ if (uninstall) {
   // 1. Remove files
   removeSync(paths.scriptsMemoryDst);
   removeSync(paths.learnDst);
+  removeSync(paths.recallDst);
   removeSync(paths.initLiteDst);
 
   // 2. Remove hooks from settings.json
@@ -201,6 +204,7 @@ copyDirSync(paths.scriptsMemorySrc, paths.scriptsMemoryDst);
 // Step 2: Copy commands
 info("Step 2/4: Installing commands...");
 copyFileSync(paths.learnSrc, paths.learnDst);
+copyFileSync(paths.recallSrc, paths.recallDst);
 copyFileSync(paths.initLiteSrc, paths.initLiteDst);
 
 // Step 3: Create directories
@@ -258,6 +262,7 @@ console.log("");
 console.log("What was installed:");
 console.log(`  - Hook scripts:  ${paths.scriptsMemoryDst}`);
 console.log(`  - Learn command: ${paths.learnDst}`);
+console.log(`  - Recall command:${paths.recallDst}`);
 console.log(`  - Init command:  ${paths.initLiteDst}`);
 console.log(`  - Global dirs:   ${paths.skillsDir}`);
 console.log(`                   ${paths.sessionsDir}`);
@@ -276,6 +281,9 @@ console.log(
 );
 console.log(
   "  - /learn:        Manually trigger experience extraction anytime"
+);
+console.log(
+  "  - /recall:       Search past experiences and session history"
 );
 console.log(
   "  - /init-lite:    Generate a concise CLAUDE.md for any project"

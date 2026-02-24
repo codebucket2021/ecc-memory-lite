@@ -139,13 +139,14 @@ Go 的经验不会影响 Java，Java 的不会影响 Go。通用经验放 common
 ```
 ecc-memory-lite/
 ├── scripts/memory/
-│   ├── lib/utils.js          # 跨平台工具库（Windows/macOS/Linux）
-│   ├── session-start.js      # SessionStart Hook - 加载上次会话上下文
-│   ├── session-end.js        # SessionEnd Hook - 从 transcript 提取并保存摘要
-│   ├── pre-compact.js        # PreCompact Hook - 压缩前抢救关键信息
+│   ├── lib/utils.js          # 跨平台工具库（frontmatter 解析、相关性评分、搜索、去重等）
+│   ├── session-start.js      # SessionStart Hook - 智能加载上下文（相关性排序 + 去重）
+│   ├── session-end.js        # SessionEnd Hook - 保存摘要 + 结构化元数据
+│   ├── pre-compact.js        # PreCompact Hook - 结构化状态快照 + 统计写入
 │   └── auto-learn.js         # Stop Hook - 长会话自动提示提取经验
 ├── commands/
 │   ├── learn.md              # /learn 手动命令 - 随时触发经验提取
+│   ├── recall.md             # /recall 搜索命令 - 按关键词搜索历史经验
 │   └── init-lite.md          # /init-lite - 生成精简 CLAUDE.md
 ├── hooks/
 │   └── hooks.json            # Hook 注册配置
@@ -159,6 +160,7 @@ ecc-memory-lite/
 ├── settings.json                           # hooks 配置被合并到这里
 ├── scripts/memory/                         # Hook 脚本
 ├── commands/learn.md                       # /learn 命令
+├── commands/recall.md                      # /recall 搜索命令
 ├── commands/init-lite.md                   # /init-lite 命令
 ├── skills/learned/common/                  # 全局通用经验
 └── sessions/                               # 全局 session（fallback）
@@ -172,39 +174,55 @@ ecc-memory-lite/
 
 ## 四个 Hook 做了什么
 
-### 1. SessionStart — 加载上次上下文
+### 1. SessionStart — 智能加载上下文
 
 **触发时机**：新会话启动时
 
 - 从 `<cwd>/.claude/sessions/` 查找最近 7 天的 session 文件
 - 找不到则 fallback 到 `~/.claude/sessions/`
-- 通过 stdout 注入 Claude 上下文：`"上次会话摘要: ..."`
-- 跳过空模板，报告 learned skills 数量
+- 解析 session 文件中的**结构化元数据**（metadata 块），提取 tags/toolsUsed/filesModified 作为上下文
+- 加载 learned skills 时：
+  - **解析 YAML frontmatter**（name、tags、triggers、scope）
+  - 根据 triggers/tags 与当前上下文计算**相关性评分**
+  - **按相关性降序排序**（高相关 skill 排前面，无 frontmatter 的旧文件排末尾）
+  - **内容 hash 去重**：project 和 global 有相同内容时只加载 project 级别的
+- 通过 stdout 注入 Claude 上下文
 
-**效果**：Claude 开始新会话自动知道上次做到哪了。
+**效果**：Claude 开始新会话不仅知道上次做到哪了，还会优先看到与当前工作最相关的经验。
 
-### 2. SessionEnd — 保存会话摘要
+### 2. SessionEnd — 保存会话摘要 + 元数据
 
 **触发时机**：会话关闭时
 
 - 从 stdin 读取 `transcript_path`（Claude Code 提供）
 - 解析 JSONL transcript，提取最近 10 条用户消息、使用的工具、修改的文件
-- 写入 `<cwd>/.claude/sessions/{日期}-{项目名}-session.tmp`
+- 在文件顶部写入**结构化 metadata 块**（HTML 注释包裹 JSON，不影响 Markdown 渲染）：
+  ```
+  <!-- metadata
+  {"project":"myapp","date":"2026-02-24","started":"01:53","lastUpdated":"02:30",
+   "compactions":0,"totalMessages":11,"tags":[],"toolsUsed":["Bash","Edit"],
+   "filesModified":["src/index.js"]}
+  -->
+  ```
+- 更新已有文件时，合并 metadata 中的 toolsUsed 和 filesModified
 
-**效果**：每次会话自动生成摘要，下次可加载。
+**效果**：Session 文件变为可机器解析的结构化数据，供其他 Hook 复用。
 
-### 3. PreCompact — 压缩前抢救
+### 3. PreCompact — 结构化状态快照
 
 **触发时机**：Context 压缩前
 
-- 在 session 文件中追加压缩时间标记
-- 通过 stdout 输出提示，让 Claude 把四类关键信息写入文件：
-  1. 哪些方法已验证有效
-  2. 哪些尝试过但无效
-  3. 尚未尝试的方案
-  4. 未完成的工作及进度
+- 读取 transcript 并提取**当前统计数据**（消息数、工具、文件）
+- 将统计写入 session 文件（不再只是一个时间戳标记）
+- 更新 metadata 中的 compactions 计数
+- 通过 stdout 输出**结构化提示**，要求 Claude 写入五个小节：
+  1. **目标与约束** — 核心问题和约束条件
+  2. **当前进展** — 已完成和进行中的工作
+  3. **关键决策** — 有效方法和无效方法（附原因）
+  4. **下一步计划** — 按优先级排列
+  5. **关键文件与代码** — 文件路径和代码片段
 
-**效果**：压缩前 Claude 主动把关键决策写入外部文件，压缩丢了也不怕。
+**效果**：压缩前 Claude 主动把结构化的工作状态写入外部文件，比之前的四条笼统要求更具体、更不容易遗漏。
 
 ### 4. Auto-Learn (Stop Hook) — 自动提取经验
 
@@ -212,11 +230,11 @@ ecc-memory-lite/
 
 - 统计用户消息数，少于 15 条则跳过
 - 检查今天是否已提示过（防重复，每天最多一次）
-- 条件满足时通过 stdout 提示 Claude 提取经验：
-  - 项目专属 → `<cwd>/.claude/skills/learned/`
-  - 跨项目通用 → `~/.claude/skills/learned/common/`
+- 条件满足时通过 stdout 提示 Claude 提取经验
+- 使用**带 frontmatter 的模板**格式，包含 name、tags、triggers、scope
+- 提示**保存前检查去重**，避免重复记录相同经验
 
-**效果**：长会话自动提醒积累经验，Claude 判断有无值得记录的内容。
+**效果**：长会话自动提醒积累经验，且自动产出的 skill 文件带有标准化的 frontmatter，支持后续的智能检索和相关性排序。
 
 ---
 
@@ -242,7 +260,7 @@ node install.js --uninstall
 
 安装脚本会：
 1. 复制脚本到 `~/.claude/scripts/memory/`
-2. 复制 `/learn`、`/init-lite` 命令到 `~/.claude/commands/`
+2. 复制 `/learn`、`/recall`、`/init-lite` 命令到 `~/.claude/commands/`
 3. 创建全局目录 `~/.claude/skills/learned/common/` 和 `~/.claude/sessions/`
 4. 将 hooks 配置**合并**到已有的 `~/.claude/settings.json`（不覆盖你的其他配置）
 
@@ -269,7 +287,15 @@ node install.js --uninstall
 /learn
 ```
 
-Claude 会分析当前会话，提取错误解决方案、调试技巧、框架特性、项目约定，保存到正确目录。
+Claude 会分析当前会话，提取错误解决方案、调试技巧、框架特性、项目约定，保存到正确目录。输出的 skill 文件自动包含 YAML frontmatter（tags、triggers），支持后续的智能搜索和相关性排序。
+
+需要搜索过往经验时：
+
+```
+/recall <关键词>
+```
+
+在项目经验、通用经验和最近 30 天会话中搜索匹配的内容，按相关性排序输出最多 10 条结果，每条包含来源、标签和摘要预览。
 
 ### 实际效果示例
 
@@ -309,22 +335,75 @@ Go 项目的 gorm 经验不会出现在这里 ← 项目级隔离
 |---|---|---|
 | 定位 | 全功能插件合集（43 Skills, 31 Commands, 13 Agents） | 只聚焦记忆能力 |
 | Learn 自动化 | 实际只输出 stderr 日志，不真正触发 Claude 提取 | 通过 stdout 注入提示，Claude 真正执行提取和保存 |
+| Skill 格式 | 无标准化 | YAML frontmatter（tags/triggers/scope），支持智能检索 |
+| 加载策略 | 全部加载 | 相关性评分排序 + 内容 hash 去重 |
+| 搜索能力 | 无 | /recall 命令支持 BM25 风格的关键词搜索 |
+| Session 元数据 | 纯文本 | 结构化 metadata（JSON in HTML comment），可机器解析 |
 | 多语言隔离 | 扁平全局目录，无隔离 | 项目级 + 全局 common 双层结构 |
-| 复杂度 | 需要理解 43+ 个技能和 31 个命令 | 4 个 Hook + 1 个命令，概念清晰 |
+| 复杂度 | 需要理解 43+ 个技能和 31 个命令 | 4 个 Hook + 3 个命令，概念清晰 |
 | 依赖 | 包管理器检测、tmux、Prettier 等 | 仅需 Node.js |
 
 ---
 
-## 关键概念：四类必须保留的信息
+## 关键概念：压缩前的结构化快照
 
-跨会话记忆的核心是保留这四类信息（来自 everything-claude-code 的设计哲学）：
+跨会话记忆的核心是在压缩前保留关键信息。PreCompact Hook 使用结构化模板要求 Claude 写入五个维度的状态快照：
 
-1. **哪些方法已验证有效**（附证据）
-2. **哪些尝试过但无效**（附原因）
-3. **哪些方法尚未尝试**
-4. **哪些工作未完成**
+1. **目标与约束** — 核心问题和必须遵守的条件
+2. **当前进展** — 已完成的和进行中的工作
+3. **关键决策** — 有效方法（附证据）+ 无效方法（附原因，避免重复）
+4. **下一步计划** — 按优先级排列
+5. **关键文件与代码** — 文件路径和关键行号
 
-PreCompact Hook 在压缩前会明确提示 Claude 保存这四类信息。这是对抗 context 压缩丢失的关键防线。
+同时，pre-compact 会自动读取 transcript 并将统计信息（消息数、工具列表、修改文件）写入 session 文件，确保即使 Claude 的快照不够详细，基本统计也不会丢失。
+
+---
+
+## Skill 文件格式
+
+`/learn` 和自动学习产出的 skill 文件采用标准化的 YAML frontmatter 格式：
+
+```markdown
+---
+name: "GORM 循环外键死锁"
+tags: [gorm, database, migration]
+triggers: ["AutoMigrate", "deadlock", "circular foreign key"]
+scope: project
+created: 2026-02-24
+---
+# GORM 循环外键死锁
+
+## 问题
+gorm 的 AutoMigrate 在有外键循环引用时会死锁...
+
+## 解决方案
+手动建表，分步添加外键约束...
+```
+
+- **tags**：分类标签，用于搜索和相关性匹配
+- **triggers**：触发关键词，当项目上下文包含这些词时该 skill 优先展示
+- **scope**：`project`（项目专属）或 `global`（通用）
+- **向后兼容**：没有 frontmatter 的旧文件仍能正常加载，排序时排在末尾
+
+---
+
+## 智能加载机制
+
+相比之前的"加载全部"，现在 SessionStart 采用智能加载策略：
+
+```
+加载 skills 时：
+1. 解析每个文件的 frontmatter（triggers + tags）
+2. 用 [项目名 + 上次会话的 tasks/tools/files] 作为上下文
+3. 计算每个 skill 的相关性评分（0~1）
+4. 按评分降序排列（全部加载，但高相关排前面）
+5. 对 project 和 global 同内容的 skill 做 hash 去重
+```
+
+这意味着：
+- 写 Go 项目时，Go 相关的 skill 自动排在前面
+- 不会因为过滤而遗漏任何 skill
+- project 级别优先于 global 级别的重复内容
 
 ---
 
